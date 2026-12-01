@@ -15,7 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
-
+extern struct sleeplock namespace_lock;
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
 static int
@@ -120,8 +120,8 @@ sys_fstat(void)
 }
 
 // Create the path new as a link to the same inode as old.
-uint64
-sys_link(void)
+static uint64
+do_link(void)
 {
   char name[DIRSIZ], new[MAXPATH], old[MAXPATH];
   struct inode *dp, *ip;
@@ -182,6 +182,18 @@ bad:
   return -1;
 }
 
+uint64
+sys_link(void)
+{
+  uint64 ret;
+
+  acquiresleep(&namespace_lock);
+  ret = do_link();
+  releasesleep(&namespace_lock);
+
+  return ret;
+}
+
 // Is the directory dp empty except for "." and ".." ?
 static int
 isdirempty(struct inode *dp)
@@ -198,8 +210,8 @@ isdirempty(struct inode *dp)
   return 1;
 }
 
-uint64
-sys_unlink(void)
+static uint64
+do_unlink(void)
 {
   struct inode *ip, *dp;
   struct dirent de;
@@ -253,6 +265,19 @@ bad:
   iunlockput(dp);
   end_op();
   return -1;
+}
+
+
+uint64
+sys_unlink(void)
+{
+  uint64 ret;
+
+  acquiresleep(&namespace_lock);
+  ret = do_unlink();
+  releasesleep(&namespace_lock);
+
+  return ret;
 }
 
 static struct inode *
@@ -325,8 +350,8 @@ fail:
   return 0;
 }
 
-uint64
-sys_open(void)
+static uint64
+do_open(void)
 {
   char path[MAXPATH];
   int fd, omode;
@@ -397,7 +422,19 @@ sys_open(void)
 }
 
 uint64
-sys_mkdir(void)
+sys_open(void)
+{
+  uint64 ret;
+
+  acquiresleep(&namespace_lock);
+  ret = do_open();
+  releasesleep(&namespace_lock);
+
+  return ret;
+}
+
+static uint64
+do_mkdir(void)
 {
   char path[MAXPATH];
   struct inode *ip;
@@ -413,7 +450,19 @@ sys_mkdir(void)
 }
 
 uint64
-sys_mknod(void)
+sys_mkdir(void)
+{
+  uint64 ret;
+
+  acquiresleep(&namespace_lock);
+  ret = do_mkdir();
+  releasesleep(&namespace_lock);
+
+  return ret;
+}
+
+static uint64
+do_mknod(void)
 {
   struct inode *ip;
   char path[MAXPATH];
@@ -432,6 +481,17 @@ sys_mknod(void)
   return 0;
 }
 
+uint64
+sys_mknod(void)
+{
+  uint64 ret;
+
+  acquiresleep(&namespace_lock);
+  ret = do_mknod();
+  releasesleep(&namespace_lock);
+
+  return ret;
+}
 uint64
 sys_chdir(void)
 {
@@ -529,4 +589,274 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+// Check whether dp is inside the subtree rooted at src.
+// The namespace lock must be held.
+static int
+rename_subtree(struct inode *src, struct inode *dp)
+{
+  struct inode *cur = idup(dp);
+  struct inode *parent;
+
+  while (1) {
+    // Found the source directory in the ancestor chain.
+    if (cur == src) {
+      iput(cur);
+      return 1;
+    }
+
+    ilock(cur);
+
+    // Reached the root directory.
+    if (cur->inum == ROOTINO) {
+      iunlockput(cur);
+      return 0;
+    }
+
+    parent = dirlookup(cur, "..", 0);
+    iunlockput(cur);
+
+    // Invalid parent: conservatively reject the move.
+    if (parent == 0)
+      return 1;
+
+    cur = parent;
+  }
+}
+
+static uint64
+do_rename(void)
+{
+  char old[MAXPATH], new[MAXPATH];
+  char oldname[DIRSIZ], newname[DIRSIZ];
+
+  struct inode *odp = 0, *ndp = 0;
+  struct inode *ip = 0, *dst = 0;
+  struct inode *parent = 0;
+  struct dirent de;
+
+  uint off, dstoff, parentoff;
+  int ret = -1;
+  int isdir;
+  int cross;
+
+  if (argstr(0, old, MAXPATH) < 0 ||
+      argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+
+  odp = nameiparent(old, oldname);
+  if (odp == 0)
+    goto done;
+
+  ndp = nameiparent(new, newname);
+  if (ndp == 0)
+    goto done;
+
+  // Reject "." and "..".
+  if (namecmp(oldname, ".") == 0 ||
+      namecmp(oldname, "..") == 0 ||
+      namecmp(newname, ".") == 0 ||
+      namecmp(newname, "..") == 0)
+    goto done;
+
+  if (odp->dev != ndp->dev)
+    goto done;
+
+  cross = (odp != ndp);
+
+  // Resolve the source before locking both parents.
+  ilock(odp);
+  ip = dirlookup(odp, oldname, &off);
+  iunlock(odp);
+
+  if (ip == 0)
+    goto done;
+
+  if (ip == odp || ip == ndp)
+    goto done;
+
+  ilock(ip);
+  isdir = (ip->type == T_DIR);
+  iunlock(ip);
+
+  // Prevent moving a directory into its own subtree.
+  if (isdir && rename_subtree(ip, ndp))
+    goto done;
+
+  // Namespace lock guarantees that directory entries
+  // cannot change between lookup and this point.
+  ilock(odp);
+
+  if (cross)
+    ilock(ndp);
+
+  if (odp->nlink == 0 || ndp->nlink == 0)
+    goto unlock_parents;
+
+  ilock(ip);
+
+  if (ip->nlink < 1)
+    goto unlock_source;
+
+  // Resolve destination.
+  dst = dirlookup(ndp, newname, &dstoff);
+
+  // Same inode: successful no-op.
+  if (dst == ip) {
+    ret = 0;
+    goto unlock_source;
+  }
+
+  // Avoid recursive locking.
+  if (dst == odp || dst == ndp)
+    goto unlock_source;
+
+  if (dst != 0) {
+    ilock(dst);
+
+    // Cannot replace a directory with a file or vice versa.
+    if ((dst->type == T_DIR) != isdir)
+      goto unlock_dst;
+
+    if (dst->nlink < 1)
+      goto unlock_dst;
+
+    // Can only replace empty directories.
+    if (isdir && !isdirempty(dst))
+      goto unlock_dst;
+  }
+
+  // A cross-directory move without replacement adds
+  // one directory link to the new parent.
+  if (isdir && cross && dst == 0 &&
+      ndp->nlink >= NLINK_MAX)
+    goto unlock_dst;
+
+  // Locate the existing ".." entry before making changes.
+  if (isdir && cross) {
+    parent = dirlookup(ip, "..", &parentoff);
+
+    if (parent != odp)
+      goto unlock_dst;
+  }
+
+  // All semantic checks are complete.
+
+  if (dst != 0) {
+    // Overwrite existing destination entry.
+    memset(&de, 0, sizeof(de));
+    de.inum = ip->inum;
+    strncpy(de.name, newname, DIRSIZ);
+
+    if (writei(ndp, 0, (uint64)&de,
+               dstoff, sizeof(de)) != sizeof(de))
+      panic("rename: destination write");
+
+  } else if (!cross) {
+    // Same-directory rename without replacement.
+    memset(&de, 0, sizeof(de));
+    de.inum = ip->inum;
+    strncpy(de.name, newname, DIRSIZ);
+
+    if (writei(odp, 0, (uint64)&de,
+               off, sizeof(de)) != sizeof(de))
+      panic("rename: entry write");
+
+    ret = 0;
+    goto unlock_dst;
+
+  } else {
+    // Create destination before removing source.
+    if (dirlink(ndp, newname, ip->inum) < 0)
+      goto unlock_dst;
+  }
+
+  // Remove original directory entry.
+  memset(&de, 0, sizeof(de));
+
+  if (writei(odp, 0, (uint64)&de,
+             off, sizeof(de)) != sizeof(de))
+    panic("rename: source write");
+
+  // Update ".." and parent link counts.
+  if (isdir && cross) {
+    memset(&de, 0, sizeof(de));
+    de.inum = ndp->inum;
+    strncpy(de.name, "..", DIRSIZ);
+
+    if (writei(ip, 0, (uint64)&de,
+               parentoff, sizeof(de)) != sizeof(de))
+      panic("rename: parent write");
+
+    odp->nlink--;
+
+    // Replacing a directory produces no net increase
+    // in the destination parent's link count.
+    if (dst == 0)
+      ndp->nlink++;
+
+    iupdate(odp);
+    iupdate(ndp);
+  }
+
+  // Account for the replaced inode.
+  if (dst != 0) {
+    dst->nlink--;
+    iupdate(dst);
+
+    // Two directories in the same parent become one.
+    if (isdir && !cross) {
+      odp->nlink--;
+      iupdate(odp);
+    }
+  }
+
+  ret = 0;
+
+unlock_dst:
+  if (dst)
+    iunlock(dst);
+
+unlock_source:
+  iunlock(ip);
+
+unlock_parents:
+  if (cross)
+    iunlock(ndp);
+
+  iunlock(odp);
+
+done:
+  if (parent)
+    iput(parent);
+
+  if (dst)
+    iput(dst);
+
+  if (ip)
+    iput(ip);
+
+  if (ndp)
+    iput(ndp);
+
+  if (odp)
+    iput(odp);
+
+  end_op();
+  return ret;
+}
+
+uint64
+sys_rename(void)
+{
+  uint64 ret;
+
+  acquiresleep(&namespace_lock);
+  ret = do_rename();
+  releasesleep(&namespace_lock);
+
+  return ret;
 }

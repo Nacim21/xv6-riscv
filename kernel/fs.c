@@ -22,6 +22,8 @@
 #include "file.h"
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
+
+struct sleeplock namespace_lock;
 // there should be one superblock per disk device, but we run with
 // only one device
 struct superblock sb;
@@ -44,6 +46,9 @@ fsinit(int dev)
   readsb(dev, &sb);
   if (sb.magic != FSMAGIC)
     panic("invalid file system");
+
+  initsleeplock(&namespace_lock, "namespace");
+
   initlog(dev, &sb);
   ireclaim(dev);
 }

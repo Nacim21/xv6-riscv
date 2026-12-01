@@ -61,7 +61,7 @@ readall(char *path, char *buf, int max)
     buf[n] = 0;
   return n;
 }
-#if 0
+
 static uint
 inum(char *path)
 {
@@ -79,7 +79,7 @@ nlink(char *path)
     return -1;
   return st.nlink;
 }
-#endif
+
 // ---------------------------------------------------------------- O_APPEND
 
 static void
@@ -207,7 +207,7 @@ append_concurrent(void)
 }
 
 // ---------------------------------------------------------------- rename
-# if 0
+
 static void
 rename_file(void)
 {
@@ -420,7 +420,7 @@ rename_cycle_race(void)
   CHECK(inum("fst_m/..") == inum(".") && inum("fst_n/..") == inum("."));
   CHECK(unlink("fst_m") == 0 && unlink("fst_n") == 0);
 }
-#endif
+
 struct test {
   void (*f)(void);
   char *name;
@@ -429,7 +429,6 @@ struct test {
   {append_other_writer, "append_other_writer"},
   {append_shared, "append_shared"},
   {append_concurrent, "append_concurrent"},
-  #if 0 
   {rename_file, "rename_file"},
   {rename_replace, "rename_replace"},
   {rename_self, "rename_self"},
@@ -439,7 +438,6 @@ struct test {
   {rename_types, "rename_types"},
   {rename_concurrent, "rename_concurrent"},
   {rename_cycle_race, "rename_cycle_race"},
-  #endif
   {0, 0},
 };
 
